@@ -1,27 +1,60 @@
 {
   "name": "@locksmith/sdk",
-  "version": "0.0.1",
+  "version": "0.1.0-beta.1",
+  "description": "Locksmith management and agent clients for Node.js (CommonJS and ESM)",
   "license": "Apache-2.0",
-  "type": "module",
-  "main": "src/index.ts",
-  "types": "src/index.ts",
-  "exports": {
-    ".": "./src/index.ts"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/locksmith-hq/locksmith-sdks.git",
+    "directory": "node"
   },
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
-    "gen": "openapi-typescript ../../services/control-plane/openapi.json -o src/schema.d.ts",
-    "lint": "oxlint -c ../../.oxlintrc.json .",
-    "test": "vitest run",
+    "gen": "node scripts/gen.mjs",
+    "gen:check": "node scripts/gen.mjs --check",
+    "build": "tsup",
     "typecheck": "tsc --noEmit",
-    "format:check": "oxfmt --check -c ../../.oxfmtrc.json ."
+    "lint": "oxlint --deny-warnings src test scripts",
+    "test": "npm run build && vitest run",
+    "check:package": "publint --strict && attw --pack . --profile node16",
+    "smoke": "node test/smoke/run.cjs require && node test/smoke/run.cjs import"
   },
   "dependencies": {
     "openapi-fetch": "0.17.0"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
     "@types/node": "^22.20.5",
-    "openapi-typescript": "^7.13.0",
-    "vitest": "^5.1.0",
-    "typescript": "^5.7.0"
+    "oxlint": "1.97.0",
+    "openapi-typescript": "7.13.0",
+    "publint": "0.3.25",
+    "tsup": "9.0.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
   }
 }
