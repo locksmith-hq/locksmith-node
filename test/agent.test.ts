@@ -17,8 +17,8 @@ function fakeServer(expiresInMs = 15 * 60_000) {
       return Response.json({
         access_token: `tok-${minted}`,
         token_type: "Bearer",
-        expires_in: 900,
-        expires_at: new Date(T0 + expiresInMs).toISOString(),
+        expires_in: expiresInMs / 1000,
+        expires_at: "2000-01-01T00:00:00Z", // ignored: the lifetime is expires_in,
       });
     }
     const auth = new Headers(init?.headers).get("authorization");
@@ -61,6 +61,29 @@ describe("token handling", () => {
     expect(provider).toHaveBeenCalledTimes(2);
   });
 
+  it("does not keep a token that arrives after close()", async () => {
+    const s = fakeServer();
+    const c = createAgentClient({ gatewayUrl: "http://gw", controlPlaneUrl: "http://cp", enrollmentSecret: "lse_x", fetch: s.f, now: () => T0 });
+    const running = c.listGrants();
+    await new Promise((r) => setTimeout(r, 1));
+    c.close();
+    await running;
+    await c.listGrants();
+    expect(s.minted()).toBe(2);
+  });
+
+  it("lets one caller give up without cancelling the shared exchange", async () => {
+    const s = fakeServer();
+    const c = createAgentClient({ gatewayUrl: "http://gw", controlPlaneUrl: "http://cp", enrollmentSecret: "lse_x", fetch: s.f, now: () => T0 });
+    const stop = new AbortController();
+    const impatient = c.listGrants({ signal: stop.signal }).catch((e) => e);
+    const patient = c.listGrants();
+    stop.abort(new Error("gave up"));
+    expect((await impatient).message).toBe("gave up");
+    expect((await patient).grants).toEqual([]);
+    expect(s.minted()).toBe(1);
+  });
+
   it("uses a token given directly without any exchange", async () => {
     const s = fakeServer();
     const c = createAgentClient({ gatewayUrl: "http://gw", token: () => "direct", fetch: s.f });
@@ -84,6 +107,42 @@ describe("authorizedFetch", () => {
   });
 });
 
+describe("transport", () => {
+  it("times out a call that never answers", async () => {
+    const f = ((_u: string, init: RequestInit) =>
+      new Promise((_, no) => init.signal!.addEventListener("abort", () => no(init.signal!.reason)))) as unknown as typeof fetch;
+    const err = await createAgentClient({ gatewayUrl: "http://gw", token: "t", fetch: f, timeoutMs: 20 }).listGrants().catch((e) => e);
+    expect(err).toBeInstanceOf(LocksmithError);
+    expect(err.error).toBe("timeout");
+  });
+
+  it.each([
+    ["not json", "bad_response"],
+    ["null", "bad_response"],
+    ["{}", "bad_response"],
+  ])("refuses the success body %s", async (body, slug) => {
+    const f = (async () => new Response(body)) as unknown as typeof fetch;
+    const c = createAgentClient({ gatewayUrl: "http://gw", token: "t", fetch: f });
+    for (const call of [c.listGrants(), c.listMcpUpstreams(), c.awsCredentials(), c.kms.encrypt("k", { plaintext: "x" }), c.kms.verify("k", { message: "m", signature: "s" })])
+      await expect(call).rejects.toMatchObject({ error: slug });
+  });
+
+  it("sends a relay body as text or as base64", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const f = (async (_u: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return Response.json({ status: 200, headers: [] });
+    }) as unknown as typeof fetch;
+    const c = createAgentClient({ gatewayUrl: "http://gw", token: "t", fetch: f });
+    const req = { secretId: "s", version: 1, method: "PUT", url: "https://x/" };
+    await c.relay({ ...req, body: "héllo", headers: { a: "1" } });
+    await c.relay({ ...req, body: new Uint8Array([0xde, 0xad]) });
+    expect(bodies[0]).toMatchObject({ body: "héllo", headers: [["a", "1"]] });
+    expect(bodies[1]).toMatchObject({ body_base64: "3q0=" });
+    expect(bodies[1]).not.toHaveProperty("body");
+  });
+});
+
 describe("options", () => {
   it("needs a gateway URL and exactly one credential", () => {
     const base = { gatewayUrl: "http://gw", controlPlaneUrl: "http://cp" };
@@ -91,6 +150,9 @@ describe("options", () => {
     expect(() => createAgentClient({ controlPlaneUrl: "http://cp", enrollmentSecret: "x", gatewayUrl: "" })).toThrow(/gatewayUrl/);
     expect(() => createAgentClient({ ...base, enrollmentSecret: "x", token: "y" })).toThrow(/only one/);
     expect(() => createAgentClient({ gatewayUrl: "http://gw", enrollmentSecret: "x" })).toThrow(/controlPlaneUrl/);
+    for (const empty of [{ token: "" }, { enrollmentSecret: "" }, { workload: { policy: "", token: "x" } }, { workload: { policy: "p", token: "" } }])
+      expect(() => createAgentClient({ ...base, ...empty })).toThrow(/empty/);
+    expect(() => createAgentClient({ ...base, token: "t", timeoutMs: 0 })).toThrow(/timeoutMs/);
   });
 
   it("wraps a network failure without its request", async () => {

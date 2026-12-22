@@ -12,8 +12,13 @@ export interface ProblemFields {
 export interface LocksmithErrorInit {
   /** Problem fields from a control-plane problem+json body. */
   problem?: ProblemFields;
-  /** The gateway's fixed error slug (`no_grant`, `unauthenticated`, ...), or `transport` / `bad_response` / `bad_config` from the SDK. */
+  /**
+   * The gateway's fixed error slug (`no_grant`, `unauthenticated`, ...), or the SDK's own: `transport`, `timeout`,
+   * `bad_response`, `bad_config` or `foreign_origin`.
+   */
   error?: string;
+  /** For the gateway's `bad_request`: which check failed. */
+  reason?: string;
   /** The gateway's request id, for support. */
   requestId?: string;
   cause?: unknown;
@@ -21,7 +26,8 @@ export interface LocksmithErrorInit {
 
 /**
  * Every failure the SDK raises. `status` is the HTTP status (0 when no response arrived).
- * Control-plane problems carry `title` and `detail`; gateway errors carry `error` and `requestId`.
+ * Control-plane problems carry `title` and `detail`; gateway errors carry `error`, `requestId` and,
+ * for a `bad_request`, `reason`.
  * The message is built only from those fields, never from a request, header or token.
  */
 export class LocksmithError extends Error {
@@ -32,23 +38,22 @@ export class LocksmithError extends Error {
   readonly error: string | undefined;
   readonly requestId: string | undefined;
 
-  constructor(status: number, init: LocksmithErrorInit | ProblemFields = {}) {
-    // Accept the 0.0.x signature `new LocksmithError(status, problem)` too.
-    const i: LocksmithErrorInit =
-      "problem" in init || "error" in init || "requestId" in init || "cause" in init
-        ? (init as LocksmithErrorInit)
-        : { problem: init as ProblemFields };
-    const problem = i.problem ?? {};
+  readonly reason: string | undefined;
+
+  constructor(status: number, init: LocksmithErrorInit = {}) {
+    const problem = init.problem ?? {};
     const title = typeof problem.title === "string" ? problem.title : undefined;
     const detail = typeof problem.detail === "string" ? problem.detail : undefined;
-    super(messageOf(status, title, detail, i.error, i.requestId), i.cause === undefined ? undefined : { cause: i.cause });
+    const slug = init.error && init.reason ? `${init.error} (${init.reason})` : init.error;
+    super(messageOf(status, title, detail, slug, init.requestId), init.cause === undefined ? undefined : { cause: init.cause });
     this.name = "LocksmithError";
     this.status = status;
     this.problem = problem;
     this.title = title;
     this.detail = detail;
-    this.error = i.error;
-    this.requestId = i.requestId;
+    this.error = init.error;
+    this.reason = init.reason;
+    this.requestId = init.requestId;
   }
 
   toJSON(): Record<string, unknown> {
@@ -59,6 +64,7 @@ export class LocksmithError extends Error {
       title: this.title,
       detail: this.detail,
       error: this.error,
+      reason: this.reason,
       requestId: this.requestId,
     };
   }
@@ -84,7 +90,8 @@ export function errorFromBody(status: number, body: unknown): LocksmithError {
   const b = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const error = typeof b.error === "string" ? b.error : undefined;
   const requestId = typeof b.request_id === "string" ? b.request_id : undefined;
+  const reason = typeof b.reason === "string" ? b.reason : undefined;
   const problem: ProblemFields = {};
   for (const k of ["type", "title", "status", "detail"] as const) if (k in b) problem[k] = b[k] as never;
-  return new LocksmithError(status, { problem, error, requestId });
+  return new LocksmithError(status, { problem, error, reason, requestId });
 }

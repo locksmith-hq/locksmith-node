@@ -2,9 +2,10 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
-import { createLocksmith, LocksmithError, unwrap, VALUE_ROUTE_DENYLIST } from "../src/index.js";
-import { nodeRoot, repoRoot } from "./support/mock.js";
+import { createLocksmith, LocksmithError, paginateItems, unwrap } from "../src/index.js";
+import { repoRoot } from "./support/mock.js";
 
 const spec = JSON.parse(readFileSync(join(repoRoot, "spec", "control-plane.json"), "utf8"));
 
@@ -44,9 +45,76 @@ describe("client", () => {
   });
 });
 
+describe("transport", () => {
+  const client = (f: (r: Request, init: RequestInit) => Promise<Response>, extra = {}) =>
+    createLocksmith({ baseUrl: "http://cp", token: "t", fetch: f as unknown as typeof fetch, ...extra });
+
+  it("refuses an empty token and a base URL that is not one", () => {
+    expect(() => createLocksmith({ baseUrl: "http://cp", token: "" })).toThrow(/token is empty/);
+    expect(() => createLocksmith({ baseUrl: "cp", token: "t" })).toThrow(/baseUrl/);
+  });
+
+  it("keeps an id in its path segment", async () => {
+    const f = vi.fn(async () => json(200, {}));
+    for (const agent_id of ["", ".", ".."])
+      await expect(client(f).DELETE("/v1/agents/{agent_id}", { params: { path: { agent_id } } })).rejects.toThrow(/an id must not/);
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("raises an error when a server repeats a cursor", async () => {
+    const cursors = ["a", "b", "a"];
+    const pages = paginateItems(async () => ({ items: [], next: cursors.shift() }));
+    await expect(pages.next()).rejects.toBeInstanceOf(LocksmithError);
+    expect(cursors).toEqual([]);
+  });
+
+  it("does not follow a redirect", async () => {
+    const f = vi.fn(async (r: Request) => {
+      expect(r.redirect).toBe("manual");
+      return new Response(null, { status: 302, headers: { location: "http://elsewhere/" } });
+    });
+    const err = await client(f).GET("/v1/agents").then(unwrap).catch((e) => e);
+    expect(err).toBeInstanceOf(LocksmithError);
+    expect(err.status).toBe(302);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it("times out, and reports a network failure, as a LocksmithError", async () => {
+    const hang = (_r: Request, init: RequestInit) =>
+      new Promise<Response>((_, no) => init.signal!.addEventListener("abort", () => no(init.signal!.reason)));
+    const slow = await client(hang, { timeoutMs: 20 }).GET("/v1/agents").catch((e) => e);
+    expect([slow.name, slow.error]).toEqual(["LocksmithError", "timeout"]);
+    const down = await client(async () => Promise.reject(new TypeError("fetch failed"))).GET("/v1/agents").catch((e) => e);
+    expect([down.name, down.error]).toEqual(["LocksmithError", "transport"]);
+  });
+});
+
+describe("unwrap", () => {
+  it("keeps a one-time credential readable and out of what is printed", async () => {
+    const f = async () => json(201, { agent: { id: "agt_a" }, enrollment_secret: "lse_once" });
+    const c = createLocksmith({ baseUrl: "http://cp", token: "t", fetch: f as unknown as typeof fetch });
+    const made = unwrap(await c.POST("/v1/agents", { body: { name: "a" } as never }));
+    expect(made.enrollment_secret).toBe("lse_once");
+    expect(JSON.parse(JSON.stringify(made)).enrollment_secret).toBe("lse_once");
+    expect(inspect([made])).toContain("[REDACTED]");
+    expect(inspect([made])).not.toContain("lse_once");
+  });
+});
+
+describe("paginate", () => {
+  it("stops with an error when the server repeats a cursor", async () => {
+    const seen: number[] = [];
+    const walk = async () => {
+      for await (const n of paginateItems(async () => ({ items: [1], next: "same" }))) seen.push(n);
+    };
+    await expect(walk()).rejects.toMatchObject({ error: "bad_response" });
+    expect(seen).toEqual([1, 1]);
+  });
+});
+
 describe("generated code", () => {
   it("matches the spec (run `npm run gen` if this fails)", () => {
-    execFileSync(process.execPath, [join(nodeRoot, "scripts", "gen.mjs"), "--check"], { stdio: "pipe" });
+    execFileSync(process.execPath, [join(repoRoot, "scripts", "gen.mjs"), "--check"], { stdio: "pipe" });
   });
 
   it("types every operationId in both specs", () => {
@@ -55,7 +123,7 @@ describe("generated code", () => {
       ["gateway.json", "gateway.ts"],
     ] as const) {
       const s = JSON.parse(readFileSync(join(repoRoot, "spec", file), "utf8"));
-      const text = readFileSync(join(nodeRoot, "src", "generated", gen), "utf8");
+      const text = readFileSync(join(repoRoot, "src", "generated", gen), "utf8");
       const ids = Object.values<Record<string, { operationId?: string }>>(s.paths).flatMap((p) =>
         Object.values(p).flatMap((op) => (op.operationId ? [op.operationId] : [])),
       );
@@ -64,15 +132,8 @@ describe("generated code", () => {
     }
   });
 
-  it("exposes no plaintext value or material route", () => {
+  it("has no route that returns a stored value", () => {
     const matching = Object.keys(spec.paths).filter((p) => /\/(value|material|plaintext)(\/|$)/.test(p) || p.startsWith("/internal/"));
-    expect(VALUE_ROUTE_DENYLIST.length).toBeGreaterThan(0);
-    for (const p of matching) expect(VALUE_ROUTE_DENYLIST as readonly string[], p).toContain(p);
-  });
-
-  it("does not type the material route on the client", () => {
-    const c = createLocksmith({ baseUrl: "http://localhost", token: "t", fetch: async () => new Response("{}") });
-    // @ts-expect-error the material route is not part of the SDK surface
-    void c.GET("/internal/v1/secrets/{secret_id}/versions/{version}/material", {});
+    expect(matching).toEqual([]);
   });
 });

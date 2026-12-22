@@ -5,10 +5,8 @@ export {
   unwrap,
   paginate,
   paginateItems,
-  VALUE_ROUTE_DENYLIST,
   type LocksmithClient,
   type LocksmithOptions,
-  type PublicPaths,
   type TokenSource,
   type Page,
   type paths,
@@ -17,7 +15,6 @@ export {
 } from "./management.js";
 export {
   createAgentClient,
-  AwsCredentials,
   RENEW_BEFORE_MS,
   type AgentClient,
   type AgentClientOptions,
@@ -26,11 +23,11 @@ export {
   type RelayResult,
   type Grant,
   type GrantList,
-  type AwsCredentialsRequest,
-  type AwsCredentialsWire,
   type GatewayErrorBody,
-  type RelayWireRequest,
-  type RelayWireResponse,
 } from "./agent.js";
+export { AwsCredentials, type AwsCredentialsRequest } from "./aws.js";
+export { KmsDataKey, KmsPlaintext, type AgentKms, type KmsCiphertext, type KmsContext } from "./kms.js";
+export type { BytesInput } from "./bytes.js";
+export { DEFAULT_TIMEOUT_MS, type CallOptions } from "./http.js";
 export { LocksmithError, type ProblemFields, type LocksmithErrorInit } from "./errors.js";
 export type { paths as GatewayPaths, components as GatewayComponents } from "./generated/gateway.js";

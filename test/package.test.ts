@@ -5,14 +5,14 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { nodeRoot } from "./support/mock.js";
+import { repoRoot } from "./support/mock.js";
 
 let consumer: string;
 
 beforeAll(() => {
   consumer = mkdtempSync(join(tmpdir(), "locksmith-consumer-"));
   mkdirSync(join(consumer, "node_modules", "@locksmith"), { recursive: true });
-  symlinkSync(nodeRoot, join(consumer, "node_modules", "@locksmith", "sdk"), "dir");
+  symlinkSync(repoRoot, join(consumer, "node_modules", "@locksmith", "sdk"), "dir");
   writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", private: true }));
 });
 
@@ -25,7 +25,7 @@ const node = (args: string[]) => execFileSync(process.execPath, args, { cwd: con
 const probe = `
   const ok = typeof sdk.createLocksmith === "function" && typeof sdk.createAgentClient === "function"
     && typeof sdk.unwrap === "function" && typeof sdk.paginate === "function"
-    && new sdk.LocksmithError(404, { title: "Not Found" }) instanceof Error;
+    && new sdk.LocksmithError(404, { problem: { title: "Not Found" } }) instanceof Error;
   const c = sdk.createLocksmith({ baseUrl: "http://cp", token: "t" });
   console.log(JSON.stringify({ ok, get: typeof c.GET }));
 `;
@@ -70,7 +70,7 @@ describe("built package", () => {
         files: ["esm.mts", "cjs.cts"],
       }),
     );
-    const tsc = join(nodeRoot, "node_modules", "typescript", "bin", "tsc");
+    const tsc = join(repoRoot, "node_modules", "typescript", "bin", "tsc");
     const trace = execFileSync(process.execPath, [tsc, "-p", consumer, "--traceResolution"], { cwd: consumer, encoding: "utf8" });
     expect(trace).toMatch(/dist\/index\.d\.ts'/);
     expect(trace).toMatch(/dist\/index\.d\.cts'/);

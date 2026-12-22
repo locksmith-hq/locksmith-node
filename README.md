@@ -1,25 +1,23 @@
 # @locksmith/sdk
 
-Locksmith clients for Node.js 18 and later, built as both CommonJS and ESM with type declarations
+[Locksmith](https://github.com/locksmith-hq/locksmith) clients for Node.js 22 and later, built as both CommonJS and ESM with type declarations
 for each. Apache-2.0.
 
 - **Management client** (`createLocksmith`): a typed client for the control plane, generated from
-  [`spec/control-plane.json`](../spec/control-plane.json) with openapi-typescript and called through
+  [`spec/control-plane.json`](spec/control-plane.json) with openapi-typescript and called through
   openapi-fetch. Signed in with a person's access token.
 - **Agent client** (`createAgentClient`): what an agent calls. It exchanges an enrollment secret or a
   CI/Kubernetes OIDC token for a short-lived agent token, keeps it fresh, lists grants, relays HTTP
-  calls through the gateway, gets AWS credentials and lists MCP upstreams. It never holds a stored
-  secret, and implements [the agent client contract](../README.md#the-agent-client-contract).
+  calls through the gateway, gets AWS credentials, uses KMS keys and lists MCP upstreams. It never holds
+  a stored secret.
 
 ## Install
 
 Not on npm yet. From a checkout of this repository:
 
 ```sh
-cd node
 npm ci
-npm run build          # writes dist/
-npm pack               # locksmith-sdk-0.1.0-beta.1.tgz, installable with `npm i ./locksmith-sdk-0.1.0-beta.1.tgz`
+npm pack               # builds dist/ and writes locksmith-sdk-0.1.0-beta.1.tgz, installable with `npm i ./locksmith-sdk-0.1.0-beta.1.tgz`
 ```
 
 ```js
@@ -54,8 +52,9 @@ try {
 ```
 
 `unwrap` returns the data (or `undefined` for a 204) and throws `LocksmithError` for a problem+json.
-`paginate` yields whole `{ items, next }` pages; `paginateItems` yields their items. Routes that would
-return a stored value are not part of the client's type (`VALUE_ROUTE_DENYLIST`).
+`paginate` yields whole `{ items, next }` pages; `paginateItems` yields their items. No route returns a stored
+secret value. For the few that answer with a file (a certificate chain, a log export), pass openapi-fetch's
+`parseAs: "text"` or `"arrayBuffer"`.
 
 ## Agent client
 
@@ -85,17 +84,25 @@ console.log(res.status, res.text()); // the upstream status is data: a 404 here 
 const creds = await agent.awsCredentials({ role_arn: "arn:aws:iam::123456789012:role/deploy" });
 process.stdout.write(creds.toCredentialProcess()); // for an AWS CLI credential_process helper
 
+// A KMS key the agent has a grant on, without ever holding the key. Strings are taken as UTF-8.
+const sealed = await agent.kms.encrypt("kms_orders", { plaintext: "4111...", context: "order=42" });
+const opened = await agent.kms.decrypt("kms_orders", { ciphertext: sealed.ciphertext, context: "order=42" });
+opened.plaintext; // Uint8Array; printing `opened` shows [REDACTED]
+
 const upstreams = await agent.listMcpUpstreams();
 // agent.mcpUrl and agent.authorizedFetch (adds the token, refuses other origins) plug into MCP clients.
 ```
 
 The token is exchanged on the first call (or on `await agent.authenticate()`), reused, and exchanged
-again before a call once it is expired or within 60 seconds of `expires_at`; concurrent calls share
-one exchange. A token minted elsewhere can be passed as `token` instead (a string or a function).
+again before a call when it has less than 60 seconds left (its life is counted from `expires_in` on the
+local clock); concurrent calls share one exchange. A 401 from the gateway fails that call and drops the
+token, so the next call exchanges again. A token minted elsewhere can be passed as `token` instead (a string or a function).
 
 Errors are `LocksmithError`: `status` (0 when no response arrived), and either `title`/`detail` from a
-control-plane problem or `error` (the gateway's slug, such as `no_grant`) and `requestId`. There are no
-retries.
+control-plane problem or `error` (the gateway's slug, such as `no_grant`), `requestId` and, for
+`bad_request`, `reason`. The SDK's own slugs are `transport`, `timeout`, `bad_response`, `bad_config` and
+`foreign_origin`. There are no retries, and no redirect is followed. A call takes at most 30 seconds
+(`timeoutMs`), and every agent call takes an `AbortSignal`: `agent.listGrants({ signal })`.
 
 ### Secrets
 
@@ -103,16 +110,18 @@ The enrollment secret, OIDC token, agent token and person token live only in clo
 `String()`, `JSON.stringify` or `util.inspect` of a client shows them, and the SDK never writes to the
 console. `AwsCredentials` keeps `SecretAccessKey` and `SessionToken` in private fields: they are readable
 as properties but print as `[REDACTED]`; `toCredentialProcess()` is the one deliberate way to get them
-as JSON.
+as JSON. KMS plaintexts and data keys are kept the same way. Management responses that carry a one-time
+credential stay plain data, but `console.log` shows the credential as `[REDACTED]` after `unwrap`.
 
 ## Regenerate
 
 ```sh
-npm run gen        # src/generated/control-plane.ts and gateway.ts from ../spec, with openapi-typescript
+npm run gen        # src/generated/control-plane.ts and gateway.ts from spec/, with openapi-typescript
 npm run gen:check  # fails if the committed files differ (also run by the tests)
 ```
 
-Run it after `spec/` is synced, and commit the result. The generated files are marked as generated.
+`spec/` and `fixtures/` are shared by the Locksmith SDKs in every language and synced into this repository;
+run it after a sync and commit the result. The generated files are marked as generated.
 
 ## Test
 
@@ -122,11 +131,10 @@ npm test               # builds dist/, then runs vitest
 npm run lint
 npm run typecheck
 npm run check:package  # publint and are-the-types-wrong on the packed package
-npm run smoke          # plain-node smoke test of dist (also run on Node 18 and 20 in CI)
 ```
 
-The tests start `python3 ../fixtures/mock_server.py` for every scenario in `../fixtures/scenarios` and
+The tests start `python3 fixtures/mock_server.py` for every scenario in `fixtures/scenarios` and
 run each one three times: against the TypeScript source, the built ESM file and the built CommonJS file.
-A canary test feeds the values in `../fixtures/canary.json` in as credentials and checks that none of
+A canary test feeds the values in `fixtures/canary.json` in as credentials and checks that none of
 them appears in any error, printed form or console output. `test/package.test.ts` installs the package
 into a temporary project and checks `require`, `import` and the TypeScript types of both.
