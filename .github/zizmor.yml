@@ -1,0 +1,6 @@
+# Accepted zizmor findings (.github/workflows/security.yml), each with why it is safe here.
+rules:
+  adhoc-packages:
+    ignore:
+      # The package job installs the tarball it just built, into an empty project, to prove that works.
+      - ci.yml
