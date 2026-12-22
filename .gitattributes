@@ -1,3 +1,5 @@
+# The same bytes on every system: generated files and shared scenarios are compared.
+* text=auto eol=lf
 src/generated/** linguist-generated=true
 package-lock.json linguist-generated=true
 spec/*.json linguist-generated=true
