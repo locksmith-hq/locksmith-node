@@ -26,6 +26,11 @@ export function badConfig(title: string): LocksmithError {
   return new LocksmithError(0, { error: "bad_config", problem: { title } });
 }
 
+/** Refuses an id that is no path segment: `fetch` would resolve "..", and the call reach another resource. */
+export function checkSegment(id: unknown): void {
+  if (["", ".", ".."].includes(String(id ?? ""))) throw badConfig('an id must not be empty, "." or ".."');
+}
+
 export function checkTimeout(timeoutMs: number | undefined): number {
   const ms = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!(ms > 0)) throw badConfig("timeoutMs must be positive");

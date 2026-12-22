@@ -4,7 +4,7 @@ import * as openapiFetch from "openapi-fetch";
 import type { Client } from "openapi-fetch";
 import type { components, operations, paths } from "./generated/control-plane.js";
 import { errorFromBody } from "./errors.js";
-import { badConfig, badResponse, baseUrlOf, checkTimeout, withDeadline } from "./http.js";
+import { badConfig, badResponse, baseUrlOf, checkSegment, checkTimeout, withDeadline } from "./http.js";
 import { REDACTED, definePrintedForm, hideCredentials } from "./redact.js";
 
 export type { components, operations, paths };
@@ -14,6 +14,8 @@ export type { components, operations, paths };
 type CreateClient = typeof openapiFetch.default;
 const ns = openapiFetch as unknown as { default: CreateClient | { default: CreateClient } };
 const createClient: CreateClient = typeof ns.default === "function" ? ns.default : ns.default.default;
+const { defaultPathSerializer } =
+  typeof ns.default === "function" ? openapiFetch : (ns.default as unknown as typeof openapiFetch);
 
 export type LocksmithClient = Client<paths>;
 
@@ -42,6 +44,10 @@ export function createLocksmith(opts: LocksmithOptions): LocksmithClient {
     baseUrl,
     // Neither API redirects, and following one would hand the token to another address.
     redirect: "manual",
+    pathSerializer: (path, params) => {
+      for (const value of Object.values(params)) checkSegment(value);
+      return defaultPathSerializer(path, params);
+    },
     fetch: (request: Request) =>
       withDeadline(timeoutMs, request.signal, async (signal) => {
         const res = await doFetch(request, { signal });
@@ -93,11 +99,13 @@ export async function* paginate<P extends { next?: string | null }>(
   fetchPage: (cursor: string | undefined) => Promise<P>,
 ): AsyncGenerator<P, void, undefined> {
   let cursor: string | undefined;
+  const seen = new Set<string>();
   do {
     const page: P = await fetchPage(cursor);
     yield page;
-    // A server that hands back the cursor it was given would loop forever.
-    if (page.next && page.next === cursor) throw badResponse(200);
+    // A server that hands back a cursor it already gave would loop forever.
+    if (page.next && seen.has(page.next)) throw badResponse(200);
+    if (page.next) seen.add(page.next);
     cursor = page.next ?? undefined;
   } while (cursor);
 }

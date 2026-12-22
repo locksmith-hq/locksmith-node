@@ -54,6 +54,20 @@ describe("transport", () => {
     expect(() => createLocksmith({ baseUrl: "cp", token: "t" })).toThrow(/baseUrl/);
   });
 
+  it("keeps an id in its path segment", async () => {
+    const f = vi.fn(async () => json(200, {}));
+    for (const agent_id of ["", ".", ".."])
+      await expect(client(f).DELETE("/v1/agents/{agent_id}", { params: { path: { agent_id } } })).rejects.toThrow(/an id must not/);
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("raises an error when a server repeats a cursor", async () => {
+    const cursors = ["a", "b", "a"];
+    const pages = paginateItems(async () => ({ items: [], next: cursors.shift() }));
+    await expect(pages.next()).rejects.toBeInstanceOf(LocksmithError);
+    expect(cursors).toEqual([]);
+  });
+
   it("does not follow a redirect", async () => {
     const f = vi.fn(async (r: Request) => {
       expect(r.redirect).toBe("manual");

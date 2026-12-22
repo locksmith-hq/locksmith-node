@@ -24,6 +24,8 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 - `authorizedFetch` honours the signal of a `Request` it is given.
 - Management network failures are `LocksmithError`s too.
 - `paginate` raises an error when a server repeats a cursor, instead of looping forever.
+- An id of `..` is refused. It used to be dropped from the URL, so the call reached another resource.
+- `paginate` raises an error on any cursor it has seen, not only on the same one twice in a row.
 
 ### Changed
 

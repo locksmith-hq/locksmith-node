@@ -1,7 +1,7 @@
 // KMS operations an agent runs with a key it has a grant on. The key never leaves Locksmith.
 import type { components } from "./generated/gateway.js";
 import { type BytesInput, fromBase64, toBase64 } from "./bytes.js";
-import { type CallOptions, badConfig, badResponse } from "./http.js";
+import { type CallOptions, badResponse, checkSegment } from "./http.js";
 import { INSPECT, REDACTED } from "./redact.js";
 
 type WireRequest = components["schemas"]["KmsRequest"];
@@ -100,7 +100,7 @@ export interface AgentKms {
 /** Builds the KMS calls on a function that posts JSON to a gateway path. */
 export function createKms(post: (path: string, body: unknown, opts?: CallOptions) => Promise<unknown>): AgentKms {
   async function run(key: string, op: Operation, input: Partial<Record<keyof WireRequest, BytesInput>>, opts?: CallOptions) {
-    if (!key) throw badConfig("a KMS key id is required");
+    checkSegment(key);
     const body: WireRequest = {};
     for (const [name, value] of Object.entries(input)) {
       if (value !== undefined) body[name as keyof WireRequest] = toBase64(value);
