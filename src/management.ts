@@ -3,8 +3,9 @@
 import * as openapiFetch from "openapi-fetch";
 import type { Client } from "openapi-fetch";
 import type { components, operations, paths } from "./generated/control-plane.js";
-import { LocksmithError, errorFromBody } from "./errors.js";
-import { REDACTED, definePrintedForm } from "./redact.js";
+import { errorFromBody } from "./errors.js";
+import { badConfig, badResponse, baseUrlOf, checkTimeout, withDeadline } from "./http.js";
+import { REDACTED, definePrintedForm, hideCredentials } from "./redact.js";
 
 export type { components, operations, paths };
 
@@ -14,18 +15,7 @@ type CreateClient = typeof openapiFetch.default;
 const ns = openapiFetch as unknown as { default: CreateClient | { default: CreateClient } };
 const createClient: CreateClient = typeof ns.default === "function" ? ns.default : ns.default.default;
 
-/**
- * Value and key-material routes. The SDK never exposes a call to them: they are removed from the
- * client's path type, and a test checks that no route in the spec looks like one without being
- * listed here. spec/sync.py already drops `/internal` from the synced spec, so today the spec has
- * none of them; the list stays as a guard if one is ever added.
- */
-export const VALUE_ROUTE_DENYLIST = ["/internal/v1/secrets/{secret_id}/versions/{version}/material"] as const;
-
-type DeniedPath = (typeof VALUE_ROUTE_DENYLIST)[number] | Extract<keyof paths, `/internal/${string}`>;
-/** The API surface an SDK user can call: every path except the denied ones. */
-export type PublicPaths = Omit<paths, DeniedPath>;
-export type LocksmithClient = Client<PublicPaths>;
+export type LocksmithClient = Client<paths>;
 
 /** A person token, or a function read on every request so a renewed token is used. */
 export type TokenSource = string | (() => string | undefined | Promise<string | undefined>);
@@ -38,12 +28,28 @@ export interface LocksmithOptions {
   /** Act in this team workspace (its public id, `org_...`): sent as `X-Locksmith-Org`. */
   org?: string;
   fetch?: typeof fetch;
+  /** How long one call may take, in milliseconds. Default 30,000; `Infinity` for no limit. */
+  timeoutMs?: number;
 }
 
 /** Creates the management client. Call it with `GET`/`POST`/... and pass the result to `unwrap`. */
 export function createLocksmith(opts: LocksmithOptions): LocksmithClient {
-  const baseUrl = opts.baseUrl.replace(/\/+$/, "");
-  const client = createClient<PublicPaths>({ baseUrl, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
+  const baseUrl = baseUrlOf(opts.baseUrl, "baseUrl");
+  if (!opts.token) throw badConfig("token is empty");
+  const timeoutMs = checkTimeout(opts.timeoutMs);
+  const doFetch: typeof fetch = opts.fetch ?? ((...a) => globalThis.fetch(...a));
+  const client = createClient<paths>({
+    baseUrl,
+    // Neither API redirects, and following one would hand the token to another address.
+    redirect: "manual",
+    fetch: (request: Request) =>
+      withDeadline(timeoutMs, request.signal, async (signal) => {
+        const res = await doFetch(request, { signal });
+        // Read here, so the deadline covers the body too.
+        const body = await res.arrayBuffer();
+        return new Response(body.byteLength ? body : null, res);
+      }),
+  });
   const tokenSource = opts.token;
   const org = opts.org;
   client.use({
@@ -57,14 +63,18 @@ export function createLocksmith(opts: LocksmithOptions): LocksmithClient {
   return definePrintedForm(client, () => ({ baseUrl, org: org ?? null, token: REDACTED }), "LocksmithClient");
 }
 
-/** Unwraps an openapi-fetch result: returns the data, or throws a `LocksmithError`. */
+/**
+ * Unwraps an openapi-fetch result: returns the data, or throws a `LocksmithError`. Data that carries
+ * a one-time credential (an enrollment secret, an invite token) reads and serialises as it came, but
+ * `console.log` and `util.inspect` show the credential as `[REDACTED]`.
+ */
 export function unwrap<T>(r: { data?: T; error?: unknown; response: Response }): T {
   if (r.error === undefined && r.data === undefined && r.response.ok) {
     // A successful empty response (204): nothing to return.
     return undefined as T;
   }
   if (r.error !== undefined || r.data === undefined) throw errorFromBody(r.response.status, r.error);
-  return r.data;
+  return hideCredentials(r.data);
 }
 
 /** One page of a list call: `{ items, next }`. */
@@ -86,6 +96,8 @@ export async function* paginate<P extends { next?: string | null }>(
   do {
     const page: P = await fetchPage(cursor);
     yield page;
+    // A server that hands back the cursor it was given would loop forever.
+    if (page.next && page.next === cursor) throw badResponse(200);
     cursor = page.next ?? undefined;
   } while (cursor);
 }
@@ -96,5 +108,3 @@ export async function* paginateItems<T>(
 ): AsyncGenerator<T, void, undefined> {
   for await (const page of paginate(fetchPage)) yield* page.items;
 }
-
-export { LocksmithError };

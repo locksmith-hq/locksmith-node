@@ -6,16 +6,27 @@
 // serialised form of the client can contain one.
 import type { components as cp } from "./generated/control-plane.js";
 import type { components as gw } from "./generated/gateway.js";
-import { LocksmithError, errorFromBody } from "./errors.js";
-import { INSPECT, REDACTED, definePrintedForm } from "./redact.js";
+import { AwsCredentials, type AwsCredentialsRequest, type AwsCredentialsWire } from "./aws.js";
+import { type BytesInput, fromBase64, fromUtf8, toBase64, utf8 } from "./bytes.js";
+import { LocksmithError } from "./errors.js";
+import {
+  type CallOptions,
+  badConfig,
+  badResponse,
+  baseUrlOf,
+  checkTimeout,
+  jsonPost,
+  requestJson,
+  transportError,
+} from "./http.js";
+import { type AgentKms, createKms } from "./kms.js";
+import { REDACTED, definePrintedForm } from "./redact.js";
 
 export type Grant = gw["schemas"]["Grant"];
 export type GrantList = gw["schemas"]["GrantList"];
-export type RelayWireRequest = gw["schemas"]["RelayRequest"];
-export type RelayWireResponse = gw["schemas"]["RelayResponse"];
-export type AwsCredentialsRequest = gw["schemas"]["AwsCredentialsRequest"];
-export type AwsCredentialsWire = gw["schemas"]["AwsCredentials"];
 export type GatewayErrorBody = gw["schemas"]["Error"];
+type RelayWireRequest = gw["schemas"]["RelayRequest"];
+type RelayWireResponse = gw["schemas"]["RelayResponse"];
 type AgentToken = cp["schemas"]["AgentToken"];
 type AgentTokenRequest = cp["schemas"]["AgentTokenRequest"];
 type WorkloadTokenRequest = cp["schemas"]["WorkloadTokenRequest"];
@@ -23,7 +34,7 @@ type WorkloadTokenRequest = cp["schemas"]["WorkloadTokenRequest"];
 /** A value, or a function that returns a current one (called each time it is needed). */
 export type Provider = string | (() => string | Promise<string>);
 
-/** Renew a token when it is expired or expires within this many milliseconds. */
+/** Renew a token with less than this many milliseconds left. */
 export const RENEW_BEFORE_MS = 60_000;
 
 export interface AgentClientOptions {
@@ -38,6 +49,8 @@ export interface AgentClientOptions {
   /** An agent token minted elsewhere, or a function that returns a current one. No exchange is made. */
   token?: Provider;
   fetch?: typeof fetch;
+  /** How long one call may take, in milliseconds. Default 30,000; `Infinity` for no limit. Not applied to `authorizedFetch`. */
+  timeoutMs?: number;
   /** Clock, in milliseconds since the epoch; for tests. */
   now?: () => number;
 }
@@ -51,7 +64,7 @@ export interface RelayRequest {
   url: string;
   headers?: [string, string][] | Record<string, string> | Headers;
   /** A string is sent as text (`body`); bytes are sent as `body_base64`. */
-  body?: string | Uint8Array | ArrayBuffer;
+  body?: BytesInput;
 }
 
 /** The upstream's answer, already redacted by the gateway. Its status is data, never an SDK error. */
@@ -65,77 +78,23 @@ export interface RelayResult {
   json<T = unknown>(): T;
 }
 
-/**
- * Short-lived AWS credentials. The secret key and session token are readable as properties but
- * are left out of `JSON.stringify`, `String()` and `util.inspect`; `toCredentialProcess()` gives
- * the full `credential_process` JSON on purpose.
- */
-export class AwsCredentials {
-  readonly Version = 1 as const;
-  readonly AccessKeyId: string;
-  readonly Expiration: string;
-  readonly #secretAccessKey: string;
-  readonly #sessionToken: string;
-
-  constructor(wire: AwsCredentialsWire) {
-    this.AccessKeyId = wire.AccessKeyId;
-    this.Expiration = wire.Expiration;
-    this.#secretAccessKey = wire.SecretAccessKey;
-    this.#sessionToken = wire.SessionToken;
-  }
-
-  get SecretAccessKey(): string {
-    return this.#secretAccessKey;
-  }
-
-  get SessionToken(): string {
-    return this.#sessionToken;
-  }
-
-  /** The AWS CLI `credential_process` output, with the secret values. Write it to stdout, nowhere else. */
-  toCredentialProcess(): string {
-    return JSON.stringify({
-      Version: 1,
-      AccessKeyId: this.AccessKeyId,
-      SecretAccessKey: this.#secretAccessKey,
-      SessionToken: this.#sessionToken,
-      Expiration: this.Expiration,
-    });
-  }
-
-  toJSON(): Record<string, unknown> {
-    return {
-      Version: 1,
-      AccessKeyId: this.AccessKeyId,
-      SecretAccessKey: REDACTED,
-      SessionToken: REDACTED,
-      Expiration: this.Expiration,
-    };
-  }
-
-  toString(): string {
-    return `AwsCredentials ${JSON.stringify(this.toJSON())}`;
-  }
-
-  [INSPECT](): string {
-    return this.toString();
-  }
-}
-
 export interface AgentClient {
   /** The calling agent's unexpired grants (ids and names, never a value). */
-  listGrants(): Promise<GrantList>;
+  listGrants(opts?: CallOptions): Promise<GrantList>;
   /** Sends one HTTP request through the gateway with the grant's secret injected. */
-  relay(req: RelayRequest): Promise<RelayResult>;
+  relay(req: RelayRequest, opts?: CallOptions): Promise<RelayResult>;
   /** Short-lived AWS credentials for a bound role or base-credential secret. */
-  awsCredentials(req?: AwsCredentialsRequest): Promise<AwsCredentials>;
+  awsCredentials(req?: AwsCredentialsRequest, opts?: CallOptions): Promise<AwsCredentials>;
+  /** Encrypt, decrypt, sign and MAC with a KMS key the agent has a grant on, without holding the key. */
+  readonly kms: AgentKms;
   /** Names of the upstream MCP servers this agent may use through `${mcpUrl}/upstream/{name}`. */
-  listMcpUpstreams(): Promise<string[]>;
+  listMcpUpstreams(opts?: CallOptions): Promise<string[]>;
   /** The gateway's MCP endpoint. */
   readonly mcpUrl: string;
   /**
    * A fetch that adds the agent token, for MCP clients and other libraries that take a fetch.
-   * It refuses any URL outside the gateway's origin, so the token never goes elsewhere.
+   * It refuses any URL outside the gateway's origin and follows no redirect, so the token never
+   * goes elsewhere.
    */
   authorizedFetch: typeof fetch;
   /**
@@ -143,213 +102,222 @@ export interface AgentClient {
    * rather than on the first call. Calls made afterwards still renew the token when it is due.
    * Does nothing for a `token` given directly.
    */
-  authenticate(): Promise<void>;
-  /** Forgets the current agent token. */
+  authenticate(opts?: CallOptions): Promise<void>;
+  /** Forgets the current agent token. The client still works: its next call exchanges again. */
   close(): void;
 }
 
+type Credential =
+  | { kind: "token"; token: Provider }
+  | { kind: "workload"; policy: string; token: Provider }
+  | { kind: "enrollment_secret"; secret: string };
+
 function env(name: string): string | undefined {
-  const v = typeof process !== "undefined" ? process.env?.[name] : undefined;
-  return v ? v : undefined;
+  return process.env[name] || undefined;
 }
 
-function trimUrl(u: string): string {
-  return u.replace(/\/+$/, "");
+/** The one credential the options give, with the enrollment secret's environment fallback. */
+function credentialOf(opts: AgentClientOptions): Credential {
+  const given = [opts.token, opts.workload, opts.enrollmentSecret].filter((x) => x !== undefined);
+  if (given.length > 1) throw badConfig("give only one of enrollmentSecret, workload or token");
+  if (opts.token !== undefined) {
+    if (!opts.token) throw badConfig("token is empty");
+    return { kind: "token", token: opts.token };
+  }
+  if (opts.workload !== undefined) {
+    if (!opts.workload.policy) throw badConfig("workload.policy is empty");
+    if (!opts.workload.token) throw badConfig("workload.token is empty");
+    return { kind: "workload", ...opts.workload };
+  }
+  if (opts.enrollmentSecret === "") throw badConfig("enrollmentSecret is empty");
+  const secret = opts.enrollmentSecret ?? env("LOCKSMITH_ENROLLMENT_SECRET");
+  if (!secret) throw badConfig("one of enrollmentSecret, workload or token is required");
+  return { kind: "enrollment_secret", secret };
 }
 
-function badConfig(what: string): LocksmithError {
-  return new LocksmithError(0, { error: "bad_config", problem: { title: what } });
+async function resolve(p: Provider, what: string): Promise<string> {
+  const value = typeof p === "function" ? await p() : p;
+  if (typeof value !== "string" || !value) throw badConfig(`the ${what} function returned no token`);
+  return value;
 }
 
-function resolve(p: Provider): Promise<string> {
-  return Promise.resolve(typeof p === "function" ? p() : p);
+/** Waits for a shared promise, giving up (without cancelling it for others) when `signal` fires. */
+function abandonable<T>(shared: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return shared;
+  return new Promise((ok, fail) => {
+    const onAbort = () => fail(signal.reason);
+    if (signal.aborted) onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    shared.then(ok, fail).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
-const textDecoder = new TextDecoder("utf-8");
-const textEncoder = new TextEncoder();
+/** Holds the agent token: exchanges for it, renews it before it ends, shares one exchange. */
+function tokenSource(credential: Credential, controlPlaneUrl: string | undefined, doFetch: typeof fetch, timeoutMs: number, now: () => number) {
+  let current: { token: string; renewAt: number } | undefined;
+  let inflight: Promise<string> | undefined;
+  let generation = 0;
+
+  async function exchangeRequest(): Promise<[path: string, body: AgentTokenRequest | WorkloadTokenRequest]> {
+    if (credential.kind === "workload")
+      return [
+        "/v1/workload-tokens",
+        { policy: credential.policy, token: await resolve(credential.token, "workload.token") },
+      ];
+    return ["/v1/agent-tokens", { enrollment_secret: (credential as { secret: string }).secret }];
+  }
+
+  async function exchange(): Promise<{ token: string; renewAt: number }> {
+    const [path, body] = await exchangeRequest();
+    // Counted on our own clock from before the request, so a wrong clock can't make a good token look stale.
+    const sent = now();
+    const t = await requestJson<Partial<AgentToken>>(doFetch, controlPlaneUrl + path, jsonPost(body), timeoutMs);
+    if (typeof t.access_token !== "string" || !t.access_token) throw badResponse(200);
+    const lifetime = typeof t.expires_in === "number" ? t.expires_in * 1000 : 0;
+    return { token: t.access_token, renewAt: sent + lifetime - RENEW_BEFORE_MS };
+  }
+
+  function sharedExchange(): Promise<string> {
+    const started = generation;
+    inflight = exchange().then(
+      (fresh) => {
+        // After `forget`, a token still on its way serves the callers waiting for it and is not kept.
+        if (started === generation) [current, inflight] = [fresh, undefined];
+        return fresh.token;
+      },
+      (e: unknown) => {
+        if (started === generation) inflight = undefined;
+        throw e;
+      },
+    );
+    return inflight;
+  }
+
+  return {
+    /** The token to use now: a current one, or a new one from an exchange concurrent callers share. */
+    get(signal?: AbortSignal, force = false): Promise<string> {
+      if (credential.kind === "token") return abandonable(resolve(credential.token, "token"), signal);
+      if (!force && current && now() < current.renewAt) return Promise.resolve(current.token);
+      return abandonable(inflight ?? sharedExchange(), signal);
+    },
+    /** Drops a token the gateway refused, unless a newer one already took its place. */
+    refused(token: string): void {
+      if (current?.token === token) current = undefined;
+    },
+    forget(): void {
+      generation++;
+      current = undefined;
+      inflight = undefined;
+    },
+  };
+}
 
 /** Creates the agent client. Nothing is sent until the first call. */
 export function createAgentClient(opts: AgentClientOptions = {}): AgentClient {
   const doFetch: typeof fetch = opts.fetch ?? ((...a) => globalThis.fetch(...a));
-  const now = opts.now ?? Date.now;
-  const gatewayRaw = opts.gatewayUrl ?? env("LOCKSMITH_GATEWAY_URL");
-  if (!gatewayRaw) throw badConfig("gatewayUrl is required");
-  const gatewayUrl = trimUrl(gatewayRaw);
-  let gatewayOrigin: string;
-  try {
-    gatewayOrigin = new URL(gatewayUrl).origin;
-  } catch {
-    throw badConfig("gatewayUrl is not a URL");
-  }
+  const timeoutMs = checkTimeout(opts.timeoutMs);
+  const gatewayUrl = baseUrlOf(opts.gatewayUrl ?? env("LOCKSMITH_GATEWAY_URL"), "gatewayUrl");
+  const gatewayOrigin = new URL(gatewayUrl).origin;
+  const credential = credentialOf(opts);
+  const controlPlaneUrl =
+    credential.kind === "token" ? undefined : baseUrlOf(opts.controlPlaneUrl ?? env("LOCKSMITH_CONTROL_PLANE_URL"), "controlPlaneUrl");
+  const tokens = tokenSource(credential, controlPlaneUrl, doFetch, timeoutMs, opts.now ?? Date.now);
 
-  const staticToken = opts.token;
-  const workload = opts.workload;
-  const enrollment = staticToken || workload ? undefined : (opts.enrollmentSecret ?? env("LOCKSMITH_ENROLLMENT_SECRET"));
-  const sources = [staticToken, workload, enrollment].filter((x) => x !== undefined).length;
-  if (sources === 0) throw badConfig("one of enrollmentSecret, workload or token is required");
-  if ([opts.token, opts.workload, opts.enrollmentSecret].filter((x) => x !== undefined).length > 1)
-    throw badConfig("give only one of enrollmentSecret, workload or token");
-  const cpRaw = opts.controlPlaneUrl ?? env("LOCKSMITH_CONTROL_PLANE_URL");
-  if (!staticToken && !cpRaw) throw badConfig("controlPlaneUrl is required for a token exchange");
-  const controlPlaneUrl = cpRaw ? trimUrl(cpRaw) : undefined;
-  const credentialKind = staticToken ? "token" : workload ? "workload" : "enrollment_secret";
-
-  let token: string | undefined;
-  let expiresAt = 0;
-  let inflight: Promise<string> | undefined;
-
-  async function post(url: string, body: unknown): Promise<Response> {
+  async function gatewayJson<T>(path: string, init: RequestInit, { signal }: CallOptions = {}): Promise<T> {
+    signal?.throwIfAborted();
+    const token = await tokens.get(signal);
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${token}`);
     try {
-      return await doFetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify(body),
-      });
-    } catch (cause) {
-      throw new LocksmithError(0, { error: "transport", cause });
+      return await requestJson<T>(doFetch, gatewayUrl + path, { ...init, headers }, timeoutMs, signal);
+    } catch (e) {
+      if (e instanceof LocksmithError && e.status === 401) tokens.refused(token);
+      throw e;
     }
   }
+  const get = <T>(path: string, o?: CallOptions) => gatewayJson<T>(path, { headers: { accept: "application/json" } }, o);
+  const post = <T>(path: string, body: unknown, o?: CallOptions) => gatewayJson<T>(path, jsonPost(body), o);
 
-  async function exchange(): Promise<string> {
-    let res: Response;
-    if (workload) {
-      const req: WorkloadTokenRequest = { policy: workload.policy, token: await resolve(workload.token) };
-      res = await post(`${controlPlaneUrl}/v1/workload-tokens`, req);
-    } else {
-      const req: AgentTokenRequest = { enrollment_secret: enrollment as string };
-      res = await post(`${controlPlaneUrl}/v1/agent-tokens`, req);
-    }
-    const body = await readJson(res);
-    if (!res.ok) throw errorFromBody(res.status, body);
-    const t = body as Partial<AgentToken> | undefined;
-    if (!t || typeof t.access_token !== "string") throw new LocksmithError(res.status, { error: "bad_response" });
-    const exp = Date.parse(t.expires_at ?? "");
-    expiresAt = Number.isNaN(exp) ? now() + (typeof t.expires_in === "number" ? t.expires_in * 1000 : 0) : exp;
-    token = t.access_token;
-    return token;
-  }
-
-  /** The current agent token: exchanged before a call when missing, expired or within 60 s of expiry; one exchange for concurrent callers. */
-  function currentToken(force = false): Promise<string> {
-    if (staticToken !== undefined) return resolve(staticToken);
-    if (!force && token && now() < expiresAt - RENEW_BEFORE_MS) return Promise.resolve(token);
-    inflight ??= exchange().finally(() => {
-      inflight = undefined;
-    });
-    return inflight;
-  }
-
-  async function gatewayFetch(pathOrUrl: string, init: RequestInit = {}): Promise<Response> {
+  const authorizedFetch: typeof fetch = async (input, init) => {
+    const isRequest = input instanceof Request;
     let target: URL;
     try {
-      target = new URL(pathOrUrl, gatewayUrl + "/");
+      target = new URL(isRequest ? input.url : String(input), `${gatewayUrl}/`);
     } catch {
       throw badConfig("not a URL");
     }
     if (target.origin !== gatewayOrigin) throw new LocksmithError(0, { error: "foreign_origin" });
-    const t = await currentToken();
-    const headers = new Headers(init.headers);
-    headers.set("authorization", `Bearer ${t}`);
+    const signal = init?.signal ?? (isRequest ? input.signal : undefined);
+    const token = await tokens.get(signal ?? undefined);
+    const headers = new Headers(init?.headers ?? (isRequest ? input.headers : undefined));
+    headers.set("authorization", `Bearer ${token}`);
+    const base = isRequest ? { method: input.method, body: input.body, ...(input.body ? { duplex: "half" } : {}) } : {};
+    let res: Response;
     try {
-      return await doFetch(target.href, { ...init, headers });
+      res = await doFetch(target.href, { ...base, ...init, signal: signal ?? null, headers, redirect: "manual" } as RequestInit);
     } catch (cause) {
-      throw new LocksmithError(0, { error: "transport", cause });
+      throw transportError(cause, signal);
     }
-  }
-
-  async function gatewayJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await gatewayFetch(gatewayUrl + path, init);
-    const body = await readJson(res);
-    if (!res.ok) throw errorFromBody(res.status, body);
-    if (body === undefined) throw new LocksmithError(res.status, { error: "bad_response" });
-    return body as T;
-  }
-
-  const authorizedFetch: typeof fetch = (input, init) => {
-    if (typeof Request !== "undefined" && input instanceof Request) {
-      const merged = { method: input.method, headers: input.headers, body: input.body, duplex: "half", ...init } as RequestInit;
-      return gatewayFetch(input.url, merged);
-    }
-    return gatewayFetch(String(input), init);
+    if (res.status === 401) tokens.refused(token);
+    return res;
   };
 
   const client: AgentClient = {
     mcpUrl: `${gatewayUrl}/mcp`,
     authorizedFetch,
-    listGrants() {
-      return gatewayJson<GrantList>("/v1/grants");
+    kms: createKms(post),
+    async listGrants(o) {
+      const list = await get<GrantList>("/v1/grants", o);
+      if (!Array.isArray(list.grants)) throw badResponse(200);
+      return list;
     },
-    async listMcpUpstreams() {
-      const body = await gatewayJson<gw["schemas"]["UpstreamList"]>("/v1/mcp/upstreams");
-      return body.upstreams;
+    async listMcpUpstreams(o) {
+      const { upstreams } = await get<gw["schemas"]["UpstreamList"]>("/v1/mcp/upstreams", o);
+      if (!Array.isArray(upstreams)) throw badResponse(200);
+      return upstreams;
     },
-    async awsCredentials(req = {}) {
-      const wire = await gatewayJson<AwsCredentialsWire>("/v1/aws/credentials", jsonInit(req));
+    async awsCredentials(req = {}, o) {
+      const wire = await post<AwsCredentialsWire>("/v1/aws/credentials", req, o);
+      if (!wire.AccessKeyId || !wire.SecretAccessKey || !wire.SessionToken || !wire.Expiration) throw badResponse(200);
       return new AwsCredentials(wire);
     },
-    async relay(req) {
-      const wire: RelayWireRequest = {
-        secret_id: req.secretId,
-        version: req.version,
-        method: req.method,
-        url: req.url,
-      };
+    async relay(req, o) {
+      const wire: RelayWireRequest = { secret_id: req.secretId, version: req.version, method: req.method, url: req.url };
       if (req.headers !== undefined) wire.headers = headerPairs(req.headers);
       if (typeof req.body === "string") wire.body = req.body;
       else if (req.body !== undefined) wire.body_base64 = toBase64(req.body);
-      const res = await gatewayJson<RelayWireResponse>("/v1/relay", jsonInit(wire));
-      return relayResult(res);
+      return relayResult(await post<RelayWireResponse>("/v1/relay", wire, o));
     },
-    async authenticate() {
-      if (staticToken !== undefined) return;
-      await currentToken(true);
+    async authenticate(o) {
+      if (credential.kind !== "token") await tokens.get(o?.signal, true);
     },
-    close() {
-      token = undefined;
-      expiresAt = 0;
-    },
+    close: () => tokens.forget(),
   };
   return definePrintedForm(
     client,
-    () => ({ gatewayUrl, controlPlaneUrl: controlPlaneUrl ?? null, credential: `${credentialKind} ${REDACTED}` }),
+    () => ({ gatewayUrl, controlPlaneUrl: controlPlaneUrl ?? null, credential: `${credential.kind} ${REDACTED}` }),
     "AgentClient",
   );
 }
 
-function jsonInit(body: unknown): RequestInit {
-  return { method: "POST", headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(body) };
-}
-
-async function readJson(res: Response): Promise<unknown> {
-  const text = await res.text().catch(() => "");
-  if (!text) return undefined;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-}
-
 function headerPairs(h: NonNullable<RelayRequest["headers"]>): [string, string][] {
   if (Array.isArray(h)) return h.map(([k, v]) => [k, v]);
-  if (typeof Headers !== "undefined" && h instanceof Headers) return [...h.entries()];
-  return Object.entries(h as Record<string, string>);
-}
-
-function toBase64(b: Uint8Array | ArrayBuffer): string {
-  const bytes = b instanceof Uint8Array ? b : new Uint8Array(b);
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  if (h instanceof Headers) return [...h.entries()];
+  return Object.entries(h);
 }
 
 function relayResult(res: RelayWireResponse): RelayResult {
-  let body: Uint8Array;
-  if (typeof res.body_base64 === "string") body = new Uint8Array(Buffer.from(res.body_base64, "base64"));
-  else body = textEncoder.encode(res.body ?? "");
-  return {
+  if (typeof res.status !== "number") throw badResponse(200);
+  const body = typeof res.body_base64 === "string" ? fromBase64(res.body_base64) : utf8(res.body ?? "");
+  if (!body) throw badResponse(200);
+  const headers = (res.headers ?? []).map((h) => [String(h[0] ?? ""), String(h[1] ?? "")] as [string, string]);
+  const result: RelayResult = {
     status: res.status,
-    headers: (res.headers ?? []).map((h) => [String(h[0] ?? ""), String(h[1] ?? "")] as [string, string]),
+    headers,
     body,
-    text: () => textDecoder.decode(body),
-    json: <T>() => JSON.parse(textDecoder.decode(body)) as T,
+    text: () => fromUtf8(body),
+    json: <T>() => JSON.parse(fromUtf8(body)) as T,
   };
+  // The body is the caller's data: printing a result shows its size only.
+  return definePrintedForm(result, () => ({ status: res.status, headers, body: `<${body.length} bytes>` }), "RelayResult");
 }

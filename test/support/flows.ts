@@ -38,6 +38,7 @@ export const flows: Record<string, Flow> = {
     const grants = await c.listGrants();
     expect(grants.grants).toHaveLength(1);
     const g = grants.grants[0]!;
+    expect([g.project, g.environment]).toEqual(["Checkout", "production"]);
     const res = await c.relay({
       secretId: g.secret_id,
       version: g.current_version!,
@@ -54,10 +55,9 @@ export const flows: Record<string, Flow> = {
 
   async "agent-token-refresh"(sdk, url) {
     const c = agent(sdk, url);
-    await c.authenticate(); // first token, already expired
-    const grants = await c.listGrants(); // must exchange again first
-    expect(grants.grants).toEqual([]);
-    return { seen: [c, grants] };
+    const first = await c.listGrants(); // the token is stale on arrival, and used once
+    const second = await c.listGrants(); // exchanges again first
+    return { seen: [c, first, second] };
   },
 
   async "aws-credentials"(sdk, url) {
@@ -133,9 +133,8 @@ export const flows: Record<string, Flow> = {
     const res = await c.relay({
       secretId: "0190d8a4-0000-7000-8000-000000000001",
       version: 3,
-      method: "PUT",
-      url: "https://files.example.com/blob",
-      body: new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+      method: "GET",
+      url: "https://api.openai.com/v1/files/file-1/content",
     });
     expect(res.status).toBe(404);
     expect([...res.body]).toEqual([0, 1, 2, 255]);
@@ -146,7 +145,7 @@ export const flows: Record<string, Flow> = {
   async "relay-refused"(sdk, url) {
     const c = agent(sdk, url);
     const err = (await caught(
-      c.relay({ secretId: "0190d8a4-0000-7000-8000-000000000001", version: 3, method: "GET", url: "https://evil.example.com/" }),
+      c.relay({ secretId: "0190d8a4-0000-7000-8000-000000000001", version: 3, method: "GET", url: "https://api.openai.com/v1/models" }),
     )) as Sdk.LocksmithError;
     expect(err).toBeInstanceOf(sdk.LocksmithError);
     expect(err.status).toBe(403);
@@ -160,5 +159,64 @@ export const flows: Record<string, Flow> = {
     const grants = await c.listGrants();
     expect(grants.grants[0]?.public_id).toBe("sec_openai");
     return { seen: [c, grants] };
+  },
+
+  async "token-rejected"(sdk, url) {
+    const c = agent(sdk, url);
+    const err = (await caught(c.listGrants())) as Sdk.LocksmithError;
+    expect(err.status).toBe(401);
+    const grants = await c.listGrants(); // a new token
+    return { seen: [c, err, grants] };
+  },
+
+  async "redirect-refused"(sdk, url) {
+    const c = agent(sdk, url);
+    const err = (await caught(c.listGrants())) as Sdk.LocksmithError;
+    expect(err).toBeInstanceOf(sdk.LocksmithError);
+    expect(err.status).toBe(307);
+    return { seen: [c, err] };
+  },
+
+  async "bad-request-reason"(sdk, url) {
+    const c = agent(sdk, url);
+    const err = (await caught(c.awsCredentials({ role_arn: "not-an-arn" }))) as Sdk.LocksmithError;
+    expect(err).toBeInstanceOf(sdk.LocksmithError);
+    expect([err.status, err.error, err.reason, err.requestId]).toEqual([400, "bad_request", "role_arn", "req-400"]);
+    return { seen: [c, err] };
+  },
+
+  async "mcp-upstreams"(sdk, url) {
+    const c = agent(sdk, url);
+    expect(await c.listMcpUpstreams()).toEqual(["github", "linear"]);
+    return { seen: [c] };
+  },
+
+  async "kms-encrypt"(sdk, url) {
+    const c = agent(sdk, url);
+    const key = "kms_orders";
+    const sealed = await c.kms.encrypt(key, { plaintext: canary.kms_plaintext, context: "order=42" });
+    expect(sealed.keyVersion).toBe(1);
+    const opened = await c.kms.decrypt(key, { ciphertext: sealed.ciphertext, context: "order=42" });
+    expect(Buffer.from(opened.plaintext).toString()).toBe(canary.kms_plaintext);
+    const moved = await c.kms.reEncrypt(key, { ciphertext: sealed.ciphertext, context: "order=42", newContext: "order=43" });
+    expect([moved.keyVersion, moved.sourceKeyVersion]).toEqual([2, 1]);
+    const dataKey = await c.kms.generateDataKey(key);
+    expect(dataKey).toBeInstanceOf(sdk.KmsDataKey);
+    expect(Buffer.from(dataKey.plaintext).toString()).toBe(canary.kms_data_key);
+    expect(dataKey.ciphertext.length).toBeGreaterThan(0);
+    expect(JSON.stringify(opened)).toContain("[REDACTED]");
+    return { seen: [c, sealed, opened, moved, dataKey, { ...dataKey }] };
+  },
+
+  async "kms-sign"(sdk, url) {
+    const c = agent(sdk, url);
+    const key = "kms_orders";
+    const message = "release-1.2.3";
+    const signed = await c.kms.sign(key, { message });
+    expect((await c.kms.verify(key, { message, signature: signed.signature })).valid).toBe(true);
+    const { mac } = await c.kms.generateMac(key, { message });
+    const checked = await c.kms.verifyMac(key, { message, mac });
+    expect(checked.valid).toBe(false);
+    return { seen: [c, signed, checked] };
   },
 };

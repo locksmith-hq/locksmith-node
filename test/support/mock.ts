@@ -5,11 +5,19 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const fixtures = join(repoRoot, "fixtures");
-export const nodeRoot = join(repoRoot, "node");
 
-type CanaryKey = "enrollment_secret" | "agent_token" | "agent_token_2" | "person_token" | "oidc_token" | "aws_secret" | "aws_session";
+type CanaryKey =
+  | "enrollment_secret"
+  | "agent_token"
+  | "agent_token_2"
+  | "person_token"
+  | "oidc_token"
+  | "aws_secret"
+  | "aws_session"
+  | "kms_plaintext"
+  | "kms_data_key";
 export const canary: Record<CanaryKey, string> = JSON.parse(readFileSync(join(fixtures, "canary.json"), "utf8")).values;
 
 export const scenarioNames: string[] = readdirSync(join(fixtures, "scenarios"))

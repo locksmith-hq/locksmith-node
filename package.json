@@ -5,12 +5,20 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/locksmith-hq/locksmith-sdks.git",
-    "directory": "node"
+    "url": "git+https://github.com/locksmith-hq/locksmith-node.git"
   },
+  "homepage": "https://github.com/locksmith-hq/locksmith-node#readme",
+  "bugs": "https://github.com/locksmith-hq/locksmith-node/issues",
+  "keywords": [
+    "locksmith",
+    "secrets",
+    "ai-agents",
+    "credentials",
+    "sdk"
+  ],
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "sideEffects": false,
   "main": "./dist/index.cjs",
@@ -42,7 +50,7 @@
     "lint": "oxlint --deny-warnings src test scripts",
     "test": "npm run build && vitest run",
     "check:package": "publint --strict && attw --pack . --profile node16",
-    "smoke": "node test/smoke/run.cjs require && node test/smoke/run.cjs import"
+    "prepack": "npm run build"
   },
   "dependencies": {
     "openapi-fetch": "0.17.0"

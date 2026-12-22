@@ -1,0 +1,22 @@
+// GENERATED from spec/sensitive.json. Do not edit: run `npm run gen`.
+export const SENSITIVE_FIELDS = [
+  "SecretAccessKey",
+  "SessionToken",
+  "access_token",
+  "assertion",
+  "binding",
+  "ciphertext",
+  "code",
+  "code_verifier",
+  "credentials",
+  "enrollment_secret",
+  "lookup",
+  "password",
+  "plaintext",
+  "redirect_to",
+  "refresh_token",
+  "start_url",
+  "token",
+  "value",
+  "wrapped_dek",
+] as const;
