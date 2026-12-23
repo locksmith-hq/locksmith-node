@@ -128,6 +128,7 @@ run it after a sync and commit the result. The generated files are marked as gen
 ```sh
 npm ci
 npm test               # builds dist/, then runs vitest
+npm run coverage       # the same tests; fails under 85% of the code in src/ outside src/generated/
 npm run lint
 npm run typecheck
 npm run check:package  # publint and are-the-types-wrong on the packed package
