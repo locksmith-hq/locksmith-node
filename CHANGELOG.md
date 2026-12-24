@@ -11,6 +11,7 @@ First version in its own repository, moved from `locksmith-sdks` with its histor
 - `timeoutMs` on both clients (30 seconds by default) and an `AbortSignal` per agent call.
 - `LocksmithError.reason`, and the slugs `timeout` and `foreign_origin`.
 - `unwrap` hides one-time credentials (an enrollment secret, an invite token) from `console.log`.
+- `LocksmithError.detail` and the error's text say why the gateway refused a call, when it explains it.
 
 ### Fixed
 

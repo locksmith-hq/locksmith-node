@@ -99,8 +99,8 @@ local clock); concurrent calls share one exchange. A 401 from the gateway fails 
 token, so the next call exchanges again. A token minted elsewhere can be passed as `token` instead (a string or a function).
 
 Errors are `LocksmithError`: `status` (0 when no response arrived), and either `title`/`detail` from a
-control-plane problem or `error` (the gateway's slug, such as `no_grant`), `requestId` and, for
-`bad_request`, `reason`. The SDK's own slugs are `transport`, `timeout`, `bad_response`, `bad_config` and
+control-plane problem or `error` (the gateway's slug, such as `no_grant`), `requestId`, `detail` when the gateway
+explains the refusal and, for `bad_request`, `reason`. The SDK's own slugs are `transport`, `timeout`, `bad_response`, `bad_config` and
 `foreign_origin`. There are no retries, and no redirect is followed. A call takes at most 30 seconds
 (`timeoutMs`), and every agent call takes an `AbortSignal`: `agent.listGrants({ signal })`.
 
