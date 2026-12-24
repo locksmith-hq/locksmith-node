@@ -26,8 +26,8 @@ export interface LocksmithErrorInit {
 
 /**
  * Every failure the SDK raises. `status` is the HTTP status (0 when no response arrived).
- * Control-plane problems carry `title` and `detail`; gateway errors carry `error`, `requestId` and,
- * for a `bad_request`, `reason`.
+ * Control-plane problems carry `title` and `detail`; gateway errors carry `error`, `requestId`, `detail` when the
+ * gateway explains the refusal (which addresses the secret is bound to, for example) and, for a `bad_request`, `reason`.
  * The message is built only from those fields, never from a request, header or token.
  */
 export class LocksmithError extends Error {
@@ -93,5 +93,7 @@ export function errorFromBody(status: number, body: unknown): LocksmithError {
   const reason = typeof b.reason === "string" ? b.reason : undefined;
   const problem: ProblemFields = {};
   for (const k of ["type", "title", "status", "detail"] as const) if (k in b) problem[k] = b[k] as never;
+  // The gateway calls its explanation `message`.
+  if (typeof problem.detail !== "string" && error && typeof b.message === "string") problem.detail = b.message;
   return new LocksmithError(status, { problem, error, reason, requestId });
 }

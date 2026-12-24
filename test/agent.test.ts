@@ -29,6 +29,30 @@ function fakeServer(expiresInMs = 15 * 60_000) {
   return { f: f as unknown as typeof fetch, calls, minted: () => minted };
 }
 
+describe("refusals", () => {
+  const refusal = async (body: object) => {
+    const c = createAgentClient({
+      gatewayUrl: "http://gw",
+      token: "direct",
+      fetch: (async () => Response.json(body, { status: 403 })) as typeof fetch,
+    });
+    return (await c.listGrants().catch((e) => e)) as LocksmithError;
+  };
+
+  it("says why the gateway refused", async () => {
+    const why = "this secret can only be used on https://api.example.com";
+    const e = await refusal({ error: "no_grant", message: why, request_id: "req_1" });
+    expect([e.error, e.detail, e.requestId]).toEqual(["no_grant", why, "req_1"]);
+    expect(e.message).toBe(`no_grant: ${why} (status 403, request req_1)`);
+    expect(JSON.parse(JSON.stringify(e)).detail).toBe(why);
+  });
+
+  it("has no detail when the gateway gives none, or something that is no text", async () => {
+    expect((await refusal({ error: "no_grant", request_id: "r" })).detail).toBeUndefined();
+    expect((await refusal({ error: "no_grant", message: { a: 1 }, request_id: "r" })).detail).toBeUndefined();
+  });
+});
+
 describe("token handling", () => {
   it("exchanges once for concurrent callers", async () => {
     const s = fakeServer();
