@@ -5,7 +5,7 @@ for each. Apache-2.0.
 
 - **Management client** (`createLocksmith`): a typed client for the control plane, generated from
   [`spec/control-plane.json`](spec/control-plane.json) with openapi-typescript and called through
-  openapi-fetch. Signed in with a person's access token.
+  openapi-fetch. Signed in with an API key or a person's access token.
 - **Agent client** (`createAgentClient`): what an agent calls. It exchanges an enrollment secret or a
   CI/Kubernetes OIDC token for a short-lived agent token, keeps it fresh, lists grants, relays HTTP
   calls through the gateway, gets AWS credentials, uses KMS keys and lists MCP upstreams. It never holds
@@ -32,8 +32,8 @@ import { createLocksmith, unwrap, paginateItems, LocksmithError } from "@locksmi
 
 const ls = createLocksmith({
   baseUrl: "https://hub.example.com",
-  token: () => getPersonToken(), // a string, or a function read on every request
-  org: "org_team",               // optional: sent as X-Locksmith-Org
+  token: apiKey,   // or a person's token, or a function read on every request; left out: LOCKSMITH_API_KEY
+  org: "org_team", // optional: sent as X-Locksmith-Org; an API key belongs to one workspace and needs none
 });
 
 const agent = unwrap(await ls.GET("/v1/agents/{agent_id}", { params: { path: { agent_id: "agt_a" } } }));

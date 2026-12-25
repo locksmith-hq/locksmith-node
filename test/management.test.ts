@@ -16,6 +16,27 @@ const json = (status: number, body: unknown) =>
   });
 
 describe("client", () => {
+  it("signs in with the API key in the environment unless a token is given", async () => {
+    const f = vi.fn(async (_r: Request) => json(200, { items: [] }));
+    const opts = { baseUrl: "http://cp", fetch: f as unknown as typeof fetch };
+    const sent = () => f.mock.lastCall![0].headers.get("authorization");
+    try {
+      vi.stubEnv("LOCKSMITH_API_KEY", "lsuk_from-env");
+      const fromEnv = createLocksmith(opts);
+      unwrap(await fromEnv.GET("/v1/agents"));
+      expect(sent()).toBe("Bearer lsuk_from-env");
+      expect(inspect(fromEnv)).not.toContain("lsuk_");
+      unwrap(await createLocksmith({ ...opts, token: "person" }).GET("/v1/agents"));
+      expect(sent()).toBe("Bearer person");
+      // An empty token given on purpose is a mistake, not a reason to sign in as someone else.
+      expect(() => createLocksmith({ ...opts, token: "" })).toThrow("token is empty");
+      vi.stubEnv("LOCKSMITH_API_KEY", "");
+      expect(() => createLocksmith(opts)).toThrow("LOCKSMITH_API_KEY");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("sends no org header unless asked", async () => {
     const f = vi.fn(async (_r: Request) => json(200, { items: [] }));
     const c = createLocksmith({ baseUrl: "http://cp/", token: async () => "tok", fetch: f as unknown as typeof fetch });

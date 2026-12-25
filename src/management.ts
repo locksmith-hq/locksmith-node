@@ -1,5 +1,5 @@
 // Management client: a typed openapi-fetch client over the control-plane OpenAPI document, signed
-// in with a person's access token. Nothing here logs or persists a token or a response body.
+// in with an API key or a person's access token. Nothing here logs or persists a token or a response body.
 import * as openapiFetch from "openapi-fetch";
 import type { Client } from "openapi-fetch";
 import type { components, operations, paths } from "./generated/control-plane.js";
@@ -19,14 +19,17 @@ const { defaultPathSerializer } =
 
 export type LocksmithClient = Client<paths>;
 
-/** A person token, or a function read on every request so a renewed token is used. */
+/** An API key or a person token, or a function read on every request so a renewed token is used. */
 export type TokenSource = string | (() => string | undefined | Promise<string | undefined>);
 
 export interface LocksmithOptions {
   /** The control plane's base URL, for example https://hub.example.com. */
   baseUrl: string;
-  /** The person's access token from the install's OIDC issuer. */
-  token: TokenSource;
+  /**
+   * An API key, or a person's access token from the install's OIDC issuer. Left out, the API key in
+   * the `LOCKSMITH_API_KEY` environment variable is used.
+   */
+  token?: TokenSource;
   /** Act in this team workspace (its public id, `org_...`): sent as `X-Locksmith-Org`. */
   org?: string;
   fetch?: typeof fetch;
@@ -37,7 +40,9 @@ export interface LocksmithOptions {
 /** Creates the management client. Call it with `GET`/`POST`/... and pass the result to `unwrap`. */
 export function createLocksmith(opts: LocksmithOptions): LocksmithClient {
   const baseUrl = baseUrlOf(opts.baseUrl, "baseUrl");
-  if (!opts.token) throw badConfig("token is empty");
+  const tokenSource = opts.token ?? (globalThis.process?.env.LOCKSMITH_API_KEY || undefined);
+  if (tokenSource === undefined) throw badConfig("token is missing: pass it, or set LOCKSMITH_API_KEY");
+  if (!tokenSource) throw badConfig("token is empty");
   const timeoutMs = checkTimeout(opts.timeoutMs);
   const doFetch: typeof fetch = opts.fetch ?? ((...a) => globalThis.fetch(...a));
   const client = createClient<paths>({
@@ -56,7 +61,6 @@ export function createLocksmith(opts: LocksmithOptions): LocksmithClient {
         return new Response(body.byteLength ? body : null, res);
       }),
   });
-  const tokenSource = opts.token;
   const org = opts.org;
   client.use({
     async onRequest({ request }) {
